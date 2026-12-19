@@ -2,6 +2,7 @@
 // Chrome is reached only through what is passed in.
 import { streamTurn } from '@src/llm';
 import type { ChatModel, LearntFacts, ModelProfile, ReasoningEffort, TurnResult, WireEffort } from '@src/llm';
+import type { EgressGateway } from '@src/privacy';
 import { requestOutputLimit, wireEffort } from '@src/llm/profiles';
 import { activeBranch, appendEntry, newId } from '@src/store/conversations';
 import type { ModelRef, RunStatus, Usage } from '@src/store/types';
@@ -72,6 +73,7 @@ export interface RunOptions {
   system: string;
   signal: AbortSignal;
   emit: (event: AgentEvent) => void;
+  egress?: Pick<EgressGateway, 'validateOutbound'>;
 }
 
 export interface RunEnd {
@@ -91,10 +93,24 @@ export async function runChat(options: RunOptions): Promise<RunEnd> {
   const id = newId();
   emit({ type: 'message_start', id });
   let text = '';
+  let validatedSystem = options.system;
+  let validatedMessages = messages;
+  if (options.egress) {
+    try {
+      const checked = options.egress.validateOutbound({ system: options.system, messages });
+      validatedSystem = checked.payload.system ?? options.system;
+      validatedMessages = checked.payload.messages;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Outbound payload blocked by privacy gateway.';
+      emit({ type: 'turn_end', turn: 1 });
+      emit({ type: 'agent_end', runId: options.runId });
+      return { status: 'failed', outcome: 'failed', reason, usage: ZERO_USAGE, turns: 1 };
+    }
+  }
   const result = await streamTurn({
     chat: model.chat,
-    system: options.system,
-    messages,
+    system: validatedSystem,
+    messages: validatedMessages,
     maxOutputTokens: requestOutputLimit(model.profile),
     signal,
     onTextDelta: delta => {

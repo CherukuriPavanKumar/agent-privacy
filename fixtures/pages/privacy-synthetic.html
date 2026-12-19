@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CH-23 Synthetic Privacy Test Portal</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 1rem;
+      }
+      .card {
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 1rem;
+        margin-bottom: 1rem;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        margin-top: 0.5rem;
+      }
+      input,
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 0.4rem;
+        margin-top: 0.25rem;
+      }
+      [contenteditable='true'] {
+        border: 1px solid #9ca3af;
+        padding: 0.5rem;
+        min-height: 3rem;
+        background: #f9fafb;
+      }
+      .muted {
+        color: #4b5563;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>CH-23 Synthetic Customer Account (TEST DATA ONLY)</h1>
+      <p class="muted">
+        All values on this page are synthetic canaries created for automated privacy verification. Do not use real data.
+      </p>
+
+      <section class="card" id="summary">
+        <h2>Account Summary</h2>
+        <p id="canary-email-repeated">
+          Primary contact: <strong>john.rao@example.com</strong> · Duplicate: <span>JOHN.RAO@EXAMPLE.COM</span>
+        </p>
+        <p id="canary-unicode">
+          Verified user 🚀🔥 — reach at <span>+919876543210</span> or <span>+91 98765 43210</span> (same phone).
+        </p>
+        <p id="canary-tax">
+          PAN: <span>ABCDE1234F</span> · GSTIN: <span>27ABCDE1234F1Z0</span> · IFSC: <span>SBIN0001234</span> · UPI:
+          <span>john.rao@okhdfcbank</span>
+        </p>
+        <p id="canary-aadhaar">Aadhaar (synthetic Verhoeff): <span>2345 6789 0124</span></p>
+        <p id="canary-api">API token preview: <span>sk-proj-SYNTHETICCANARY9876543210abcdef</span></p>
+        <p id="non-pii-numbers">
+          Order #849201 · Fiscal year 2026 · Total INR 14,599.00 · Postal code 560001 · Invalid 12-digit ID 123456789012
+          · Non-Luhn card 4111-1111-1111-1112
+        </p>
+      </section>
+
+      <form class="card" id="profile-form" action="/submit" method="post">
+        <h2>Partially Filled Profile Form</h2>
+        <div class="grid">
+          <div>
+            <label for="email">Email Address</label>
+            <input id="email" name="email" type="email" autocomplete="email" value="john.rao@example.com" />
+          </div>
+          <div>
+            <label for="phone">Mobile Number</label>
+            <input id="phone" name="phone" type="tel" autocomplete="tel" value="+919876543210" />
+          </div>
+          <div>
+            <label for="pan">PAN Number</label>
+            <input id="pan" name="pan" type="text" placeholder="ABCDE1234F" value="ABCDE1234F" />
+          </div>
+          <div>
+            <label for="aadhaar">Aadhaar Number</label>
+            <input id="aadhaar" name="aadhaar" type="text" value="5678 1234 5678" />
+          </div>
+          <div>
+            <label for="card">Payment Card (Luhn synthetic)</label>
+            <input id="card" name="cardNumber" type="text" autocomplete="cc-number" value="4532 0151 1283 0366" />
+          </div>
+          <div>
+            <label for="password">Account Password</label>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              value="CANARY_PWD_DO_NOT_SERIALIZE_99!"
+            />
+          </div>
+          <div>
+            <label for="city">City (left blank)</label>
+            <input id="city" name="city" type="text" placeholder="Enter city" value="" />
+          </div>
+          <div>
+            <label for="notes-label">Notes (empty)</label>
+            <input id="notes-label" name="department" type="text" value="Engineering" />
+          </div>
+        </div>
+
+        <label for="bio">Support Notes (textarea)</label>
+        <textarea id="bio" name="notes" rows="3">
+Escalation contact: alt.user@example.org, backup card 5425-2334-3010-9903, UPI payme@ybl.</textarea
+        >
+
+        <label for="ce-notes">Editable Case Summary (contenteditable)</label>
+        <div id="ce-notes" contenteditable="true" aria-label="Case Summary">
+          Caller verified PAN PQRSK5678L and email caller.canary@example.net with callback +1 (415) 555-0199.
+        </div>
+
+        <p style="margin-top: 1rem">
+          <button type="button" id="dynamic-update-btn">Load Dynamic Record</button>
+          <button type="submit" id="save-btn">Save Profile</button>
+        </p>
+      </form>
+
+      <section class="card" id="dynamic-region" aria-live="polite">
+        <h2>Dynamic Content</h2>
+        <p id="dynamic-output">No dynamic record loaded yet.</p>
+      </section>
+    </main>
+
+    <script>
+      document.getElementById('dynamic-update-btn').addEventListener('click', () => {
+        document.getElementById('dynamic-output').textContent =
+          'Loaded record: gstin 29PQRST5678L1ZW, email dynamic.canary@example.com, ifsc HDFC0004567.';
+      });
+    </script>
+  </body>
+</html>

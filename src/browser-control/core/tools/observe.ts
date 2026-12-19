@@ -258,7 +258,39 @@ export async function screenshot(ctx: ToolContext, args: ScreenshotArgs): Promis
   let base64 = shot.base64;
   try {
     const hidden = [...hiddenNodes(observation.tree), ...observation.unplaced];
-    base64 = await blankBoxes(base64, await boxesOf(ctx, hidden, frames, origin, true), scale);
+    if (ctx.session.config.redactScreenshot) {
+      // Collect DOM-grounded candidates (masked fields NEVER carry raw values).
+      const candidateNodes = privacyCandidateNodes(observation.tree);
+      const candidates = await buildPrivacyCandidates(ctx, hidden, candidateNodes, frames, origin);
+      const vp = await tab.probe!.callGlobal<{ width: number; height: number }>(frames[0], 'viewport').catch(() => ({
+        width: cssWidth!,
+        height: shot.height / Math.max(0.01, scale),
+      }));
+      const redacted = await ctx.session.config.redactScreenshot({
+        tabId: tab.tabId,
+        base64,
+        mimeType: 'image/png',
+        width: shot.width,
+        height: shot.height,
+        scale,
+        origin,
+        viewport: {
+          scrollX: scroll.x,
+          scrollY: scroll.y,
+          width: vp.width,
+          height: vp.height,
+          contentWidth: vp.width,
+          contentHeight: vp.height,
+        },
+        candidates,
+      });
+      if (redacted.width !== shot.width || redacted.height !== shot.height) {
+        throw new Error('redacted screenshot dimensions do not match captured image');
+      }
+      base64 = redacted.base64;
+    } else {
+      base64 = await blankBoxes(base64, await boxesOf(ctx, hidden, frames, origin, true), scale);
+    }
   } catch (error) {
     // The next screenshot captures afresh rather than reuse an observation the page has moved on from.
     tab.last = undefined;
@@ -291,14 +323,124 @@ export async function screenshot(ctx: ToolContext, args: ScreenshotArgs): Promis
 }
 
 /** Nodes a screenshot paints over: masked values and options, and frames whose content was not captured or placed. */
-function hiddenNodes(roots: ONode[]): Array<{ frameId: string; backendNodeId: number }> {
-  const out: Array<{ frameId: string; backendNodeId: number }> = [];
+function hiddenNodes(roots: ONode[]): Array<{ frameId: string; backendNodeId: number; unseen?: boolean }> {
+  const out: Array<{ frameId: string; backendNodeId: number; unseen?: boolean }> = [];
   const walk = (n: ONode) => {
     if ((n.masked || n.unseen) && n.backendNodeId !== undefined)
-      out.push({ frameId: n.frameId, backendNodeId: n.backendNodeId });
+      out.push({ frameId: n.frameId, backendNodeId: n.backendNodeId, unseen: n.unseen });
     n.children.forEach(walk);
   };
   roots.forEach(walk);
+  return out;
+}
+
+interface CandidateNode {
+  frameId: string;
+  backendNodeId: number;
+  role: string;
+  text?: string;
+  masked?: boolean;
+}
+
+/** Collects visible text/field nodes for the host's DOM-grounded privacy redactor. Never includes masked values. */
+function privacyCandidateNodes(roots: ONode[]): CandidateNode[] {
+  const out: CandidateNode[] = [];
+  const seen = new Set<string>();
+  const walk = (n: ONode) => {
+    if (n.backendNodeId !== undefined) {
+      const key = `${n.frameId}:${n.backendNodeId}`;
+      if (!seen.has(key)) {
+        if (n.masked) {
+          seen.add(key);
+          out.push({ frameId: n.frameId, backendNodeId: n.backendNodeId, role: n.role, masked: true });
+        } else {
+          const text = n.value ?? (n.kind === 'text' ? n.name : undefined);
+          if (text && text.trim()) {
+            seen.add(key);
+            out.push({ frameId: n.frameId, backendNodeId: n.backendNodeId, role: n.role, text });
+          }
+        }
+      }
+    }
+    n.children.forEach(walk);
+  };
+  roots.forEach(walk);
+  return out.slice(0, 500);
+}
+
+/** Resolves CSS bounding boxes for hidden nodes (required, fail-closed) and candidate PII nodes. */
+async function buildPrivacyCandidates(
+  ctx: ToolContext,
+  hidden: Array<{ frameId: string; backendNodeId: number; unseen?: boolean }>,
+  candidates: CandidateNode[],
+  frames: FrameRecord[],
+  origin: { x: number; y: number },
+): Promise<
+  Array<{
+    nodeId: string;
+    frameId: string;
+    role: string;
+    text?: string;
+    masked?: boolean;
+    unseen?: boolean;
+    box: { x: number; y: number; width: number; height: number };
+  }>
+> {
+  const attachment = await ctx.attach();
+  const scroll = await scrollOffset(attachment.cdp, undefined);
+  const resolveBox = async (frameId: string, backendNodeId: number, required: boolean) => {
+    const frame = frames.find(f => f.frameId === frameId);
+    if (!frame) return null;
+    const quad = await topLevelQuad(attachment.cdp, frames, frame, backendNodeId, root =>
+      ctx.tab().probe!.callGlobal(root, 'viewport'),
+    ).catch(() => null);
+    if (!quad && required && !(await inDocument(ctx, frame, backendNodeId))) {
+      throw new Error('a masked element left the page after the capture; take the screenshot again');
+    }
+    if (!quad) return null;
+    const b = quadBounds(quad);
+    if (b.width <= 0 || b.height <= 0) return null;
+    return { x: b.x + scroll.x - origin.x, y: b.y + scroll.y - origin.y, width: b.width, height: b.height };
+  };
+
+  const out: Array<{
+    nodeId: string;
+    frameId: string;
+    role: string;
+    text?: string;
+    masked?: boolean;
+    unseen?: boolean;
+    box: { x: number; y: number; width: number; height: number };
+  }> = [];
+  const hiddenKeys = new Set<string>();
+
+  const hiddenResolved = await Promise.all(
+    hidden.map(async h => {
+      const key = `${h.frameId}:${h.backendNodeId}`;
+      hiddenKeys.add(key);
+      const box = await resolveBox(h.frameId, h.backendNodeId, true);
+      return box ? { nodeId: String(h.backendNodeId), frameId: h.frameId, role: h.unseen ? 'iframe' : 'field', masked: true, unseen: h.unseen, box } : null;
+    }),
+  );
+  for (const item of hiddenResolved) if (item) out.push(item);
+
+  const candResolved = await Promise.all(
+    candidates
+      .filter(c => !hiddenKeys.has(`${c.frameId}:${c.backendNodeId}`))
+      .map(async c => {
+        const box = await resolveBox(c.frameId, c.backendNodeId, Boolean(c.masked));
+        return box
+          ? {
+              nodeId: String(c.backendNodeId),
+              frameId: c.frameId,
+              role: c.role,
+              ...(c.masked ? { masked: true } : { text: c.text }),
+              box,
+            }
+          : null;
+      }),
+  );
+  for (const item of candResolved) if (item) out.push(item);
   return out;
 }
 

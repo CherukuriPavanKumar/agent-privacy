@@ -4,6 +4,7 @@ import { cutText, siteOf } from '@src/browser-control';
 import type { Result, UserStepDetails } from '@src/browser-control';
 import { requestOutputLimit, streamTurn } from '@src/llm';
 import type { ModelMessage, ToolCallRequest, TurnResult } from '@src/llm';
+import type { EgressGateway } from '@src/privacy';
 import { activeBranch, appendEntry, getEntries, newId, putEntry } from '@src/store/conversations';
 import type { Entry, EntryOf, GuardState, MessagePart, PermissionMode, RunStatus, Usage } from '@src/store/types';
 import { addUsage, ZERO_USAGE } from '@src/store/types';
@@ -78,6 +79,8 @@ export interface LoopOptions {
   takeSteering?: () => string[];
   /** Makes a small thumbnail of a screenshot for the activity block; none when absent. */
   thumbnail?: (base64: string, mimeType: string) => Promise<string | undefined>;
+  /** Central fail-closed privacy egress gateway validated before every outbound model call. */
+  egress?: Pick<EgressGateway, 'validateOutbound'>;
   /** Runs an agent tool (read_attachment, save_file); `done` is the loop's own. */
   agentTool?: (
     call: ToolCallRequest,
@@ -337,6 +340,7 @@ export class AgentLoop {
       unverified: this.#unverified(),
       signal: this.options.signal,
       messages: branch => toModelMessages(branch, { vision: model.profile.vision, unverified: this.#unverified() }),
+      egress: this.options.egress,
     });
     await this.#noteDropped();
     if (!result) return false;
@@ -882,10 +886,30 @@ export class AgentLoop {
     emit({ type: 'message_start', id });
     let text = '';
     const { reasoning, noneRetry } = turnEffort(model);
+    let validatedMessages = messages;
+    let validatedSystem = this.options.system;
+    if (this.options.egress) {
+      try {
+        const checked = this.options.egress.validateOutbound({ system: this.options.system, messages });
+        validatedMessages = checked.payload.messages;
+        validatedSystem = checked.payload.system ?? this.options.system;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Outbound payload blocked by privacy gateway.';
+        return {
+          text: '',
+          toolCalls: [],
+          finish: 'error',
+          usage: null,
+          error: { message: reason, overflow: false },
+          durationMs: 0,
+          attempts: 0,
+        };
+      }
+    }
     const reply = await streamTurn({
       chat: model.chat,
-      system: this.options.system,
-      messages,
+      system: validatedSystem,
+      messages: validatedMessages,
       tools: Object.fromEntries(tools.map(t => [t.name, { description: t.description, parameters: t.parameters }])),
       maxOutputTokens: requestOutputLimit(model.profile),
       reasoning,

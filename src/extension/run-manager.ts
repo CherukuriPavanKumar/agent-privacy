@@ -44,6 +44,7 @@ import type {
 import { EMPTY_GUARDS, UNFINISHED, ZERO_USAGE, addUsage } from '@src/store/types';
 import type { AttachmentRef, PanelCommand, PanelEventBody } from '@src/ui/protocol';
 import { createAgentSession, layerPort } from './agent-session';
+import { PrivacyLayer } from '@src/privacy';
 import { TabScope } from './bindings';
 import { PageBorder, injectBorder, listenForBorder } from './border';
 import { addPromptRoute, controllerReady } from './layer';
@@ -89,6 +90,7 @@ export class RunManager {
   readonly broker: PromptBroker;
   #runs = new Map<string, ActiveRun>();
   #sessions = new Map<string, Session>();
+  #privacy = new Map<string, PrivacyLayer>();
   /** The mode of a conversation with a run, read by the page header each turn (the user may change it). */
   #modes = new Map<string, Conversation['mode']>();
   #records = new Map<string, RunRecord>();
@@ -269,35 +271,46 @@ export class RunManager {
   }
 
   /** The conversation's layer session for a run, holding the tabs bound to it. */
-  async #openSession(conversationId: string): Promise<Session> {
+  async #openSession(conversationId: string): Promise<{ session: Session; privacy: PrivacyLayer }> {
     const controller = await controllerReady;
     await this.permissions.ready();
-    const session = createAgentSession(controller, {
-      decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
-      urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
-      // The watching rule: a tab becomes visible only while the user is on the conversation's tabs.
-      reveal: () => this.scope.watching(conversationId),
-      onTabJoined: (tabId, how) => {
-        if (how === 'shared') return;
-        void (async () => {
-          const watching = await this.scope.watching(conversationId);
-          await this.scope.add(conversationId, tabId, 'agent');
-          // Chrome brings a page-opened tab forward; out of view, the user's tab goes back on top.
-          if (how === 'page-opened' && !watching) await this.scope.restoreView(tabId);
-        })();
+    const privacy = new PrivacyLayer({ sessionId: conversationId });
+    this.#privacy.set(conversationId, privacy);
+    const session = createAgentSession(
+      controller,
+      {
+        decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
+        urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
+        // The watching rule: a tab becomes visible only while the user is on the conversation's tabs.
+        reveal: () => this.scope.watching(conversationId),
+        onTabJoined: (tabId, how) => {
+          if (how === 'shared') return;
+          void (async () => {
+            const watching = await this.scope.watching(conversationId);
+            await this.scope.add(conversationId, tabId, 'agent');
+            // Chrome brings a page-opened tab forward; out of view, the user's tab goes back on top.
+            if (how === 'page-opened' && !watching) await this.scope.restoreView(tabId);
+          })();
+        },
       },
-    });
+      privacy,
+    );
     this.#sessions.set(conversationId, session);
     for (const tabId of await this.scope.tabsOf(conversationId)) {
       // A tab on a blocked site stays out; the run says so through the layer's refusals.
       await session.share(tabId).catch(() => undefined);
     }
-    return session;
+    return { session, privacy };
   }
 
   async #closeSession(conversationId: string): Promise<void> {
     const session = this.#sessions.get(conversationId);
     this.#sessions.delete(conversationId);
+    const privacy = this.#privacy.get(conversationId);
+    if (privacy) {
+      privacy.resetSession();
+      this.#privacy.delete(conversationId);
+    }
     if (session) await (await controllerReady).closeSession(session);
   }
 
@@ -434,16 +447,23 @@ export class RunManager {
       let text: string;
       if (answer === 'given-back') {
         const controller = await controllerReady;
-        const session = createAgentSession(controller, {
-          urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
-        });
+        const privacy = new PrivacyLayer({ sessionId: `${conversationId}:reopen` });
+        const session = createAgentSession(
+          controller,
+          {
+            urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
+          },
+          privacy,
+        );
         session.shareTab(tab.id!);
         const seen = await session.call('snapshot', { tabId: tab.id });
         await controller.closeSession(session);
+        const safeText = privacy.sanitizeText(seen.text);
+        privacy.resetSession();
         text = [
           before,
           `hand-over: the user did the step (${String(details.reason)}) and gave the tab back.`,
-          seen.text,
+          safeText,
         ]
           .filter(Boolean)
           .join('\n');
@@ -1084,9 +1104,14 @@ export class RunManager {
     }
     const controller = await controllerReady;
     await this.permissions.ready();
-    const session = createAgentSession(controller, {
-      urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
-    });
+    const privacy = new PrivacyLayer({ sessionId: `screenshot:${tabId}` });
+    const session = createAgentSession(
+      controller,
+      {
+        urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
+      },
+      privacy,
+    );
     let result;
     try {
       session.shareTab(tabId);
@@ -1137,12 +1162,14 @@ export class RunManager {
         customInstructions: settings.customInstructions,
       });
       const unverified = new Set(((await getRun(conversationId))?.debt ?? []).map(d => d.toolCallId));
+      const privacy = this.#privacy.get(conversationId) ?? new PrivacyLayer({ sessionId: `${conversationId}:compact` });
       const result = await runCompaction({
         conversationId,
         model,
         fixedChars: system.length + JSON.stringify(tools.map(t => [t.name, t.description, t.parameters])).length,
         unverified,
         messages: branch => toModelMessages(branch, { vision: model.profile.vision, unverified }),
+        egress: privacy.egress,
       });
       if (model.reasoningDropped) await this.#notice(conversationId, REASONING_DROPPED, 'info');
       if (!result) {
@@ -1297,7 +1324,7 @@ export class RunManager {
           void runStarted(record.model, model.reasoning, conversation.mode, model.profile.vision, this.#runs.size > 1);
         }
         this.#modes.set(conversationId, conversation.mode);
-        const session = await this.#openSession(conversationId);
+        const { session, privacy } = await this.#openSession(conversationId);
         record.tabs = session.tabIds();
         const tools = toolsForRun({ vision: model.profile.vision });
         const loop = new AgentLoop({
@@ -1312,12 +1339,13 @@ export class RunManager {
           }),
           tools,
           mode: () => this.#modes.get(conversationId) ?? conversation.mode,
-          layer: layerPort(session, this.border),
+          layer: layerPort(session, this.border, privacy),
           host: this.#host(conversationId, session),
           signal: controller.signal,
           emit: event => this.emit(conversationId, event),
           turnCap: settings.turnCap,
           thumbnail,
+          egress: privacy.egress,
           agentTool: (call, signal) => this.#agentTool(conversationId, call, signal),
           restore: restore ? { debt: restore.debt as DebtEntry[], guards: restore.guards } : undefined,
           takeSteering: () => {

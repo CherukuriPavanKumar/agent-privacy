@@ -34,6 +34,32 @@ export interface ControllerHost {
   prompt?: UserPrompt;
 }
 
+export interface ScreenshotRegionCandidate {
+  nodeId: string;
+  frameId: string;
+  role: string;
+  /** Visible text or non-masked field value. ALWAYS undefined when `masked` is true. */
+  text?: string;
+  /** True for masked/password/secret fields or unseen iframes. */
+  masked?: boolean;
+  /** True for unplaced or skipped iframes. */
+  unseen?: boolean;
+  /** CSS pixels relative to screenshot top-left. */
+  box: { x: number; y: number; width: number; height: number };
+}
+
+export interface ScreenshotRedactionInput {
+  tabId: number;
+  base64: string;
+  mimeType: 'image/png';
+  width: number;
+  height: number;
+  scale: number;
+  origin: { x: number; y: number };
+  viewport: { scrollX: number; scrollY: number; width: number; height: number; contentWidth: number; contentHeight: number };
+  candidates: ScreenshotRegionCandidate[];
+}
+
 export interface SessionConfig {
   capabilities?: Capability[];
   /** Page state returned with actions when the request does not say. */
@@ -48,6 +74,11 @@ export interface SessionConfig {
   confirmTimeoutMs?: number;
   /** Default: 300 s. */
   askTimeoutMs?: number;
+  /**
+   * Optional host screenshot redaction hook (used by the CH-23 privacy layer to perform
+   * DOM-grounded opaque redaction with consistent pseudonym tokens). Fails closed on error.
+   */
+  redactScreenshot?: (input: ScreenshotRedactionInput) => Promise<{ base64: string; width: number; height: number }>;
   /**
    * The hardened boundary: the host's own labels, defused inside page text and quotes, and chat-template sequences
    * to break (off unless the host gives some). Only the host sets it.
@@ -464,9 +495,18 @@ export class Session {
   readonly config: Required<
     Omit<
       SessionConfig,
-      'capabilities' | 'urlPolicy' | 'confirm' | 'boundary' | 'handover' | 'decideWrite' | 'reveal' | 'onTabJoined'
+      | 'capabilities'
+      | 'urlPolicy'
+      | 'confirm'
+      | 'boundary'
+      | 'handover'
+      | 'decideWrite'
+      | 'reveal'
+      | 'onTabJoined'
+      | 'redactScreenshot'
     >
-  >;
+  > &
+    Pick<SessionConfig, 'redactScreenshot'>;
   readonly hooks: Pick<SessionConfig, 'reveal' | 'onTabJoined'>;
   readonly decideWrite: SessionConfig['decideWrite'];
   /** Fixed when the session is made: a session never gains or loses its hand-over policy. */
@@ -494,6 +534,7 @@ export class Session {
       confirmTimeoutMs: config.confirmTimeoutMs ?? 120_000,
       askTimeoutMs: config.askTimeoutMs ?? 300_000,
       uploadSources: config.uploadSources ?? ['paths', 'attachments'],
+      redactScreenshot: config.redactScreenshot,
     };
     this.#urlPolicy = normalizePolicy(config.urlPolicy ?? EMPTY_POLICY);
     this.#confirm = config.confirm ?? 'sensitive';

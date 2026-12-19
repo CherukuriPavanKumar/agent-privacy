@@ -5,6 +5,7 @@
 import { cutText, quote } from '@src/browser-control';
 import { streamTurn } from '@src/llm';
 import type { ModelMessage } from '@src/llm';
+import type { EgressGateway } from '@src/privacy';
 import { activeBranch, appendEntry, putEntry } from '@src/store/conversations';
 import type { Entry, EntryOf, LedgerLine, MessagePart } from '@src/store/types';
 import { contextChars, groupResults, messageEntries } from './context';
@@ -403,6 +404,7 @@ export async function summarise(
   units: Unit[],
   previous: string | null,
   signal?: AbortSignal,
+  egress?: Pick<EgressGateway, 'validateOutbound'>,
 ): Promise<string | null> {
   const parts = [
     previous ? `Your earlier summary:\n<agent-notes>\n${previous}\n</agent-notes>` : '',
@@ -410,11 +412,23 @@ export async function summarise(
     note('write the summary now, in the four sections.'),
   ].filter(Boolean);
   const messages: ModelMessage[] = [{ role: 'user', content: [{ type: 'text', text: parts.join('\n\n') }] }];
+  let validatedSystem = SUMMARY_SYSTEM;
+  let validatedMessages = messages;
+  if (egress) {
+    try {
+      const checked = egress.validateOutbound({ system: SUMMARY_SYSTEM, messages });
+      validatedSystem = checked.payload.system ?? SUMMARY_SYSTEM;
+      validatedMessages = checked.payload.messages;
+    } catch {
+      // Fail closed: skip summary generation rather than sending raw transcript.
+      return null;
+    }
+  }
   // The summary is written at None (Low for a model that always reasons).
   const reply = await streamTurn({
     chat: model.chat,
-    system: SUMMARY_SYSTEM,
-    messages,
+    system: validatedSystem,
+    messages: validatedMessages,
     // Within a limit the model was found to take.
     maxOutputTokens: Math.min(2_000, Math.floor(model.profile.contextWindow / 8), model.profile.maxOutput),
     ...turnEffort(model, 'none'),
@@ -453,6 +467,8 @@ export async function runCompaction(options: {
   messages: (branch: Entry[]) => ModelMessage[];
   /** The window in force: lowered for the rest of a run after a refused request. */
   window?: number;
+  /** Central privacy egress gateway validated before sending summary transcript. */
+  egress?: Pick<EgressGateway, 'validateOutbound'>;
 }): Promise<CompactionResult | null> {
   const { conversationId, model, unverified } = options;
   const window = options.window ?? model.profile.contextWindow;
@@ -470,7 +486,13 @@ export async function runCompaction(options: {
     ),
   ];
   const ledger = mergeLedger(lines, window * 4 * 0.1, unverified);
-  const written = await summarise(model, plan.old, previous?.summary ?? null, options.signal).catch(() => null);
+  const written = await summarise(
+    model,
+    plan.old,
+    previous?.summary ?? null,
+    options.signal,
+    options.egress,
+  ).catch(() => null);
   const entry = await appendEntry(conversationId, {
     type: 'compaction',
     ledger,
